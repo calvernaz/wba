@@ -8,8 +8,10 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/calvernaz/wba/pkg/httpsig"
 	"github.com/calvernaz/wba/pkg/nonce"
@@ -39,6 +41,9 @@ type Config struct {
 	// If false, unsigned requests pass through without identity headers.
 	RequireWBA bool
 
+	// Logger for structured logging. Defaults to slog.Default().
+	Logger *slog.Logger
+
 	// OnVerified is called after successful verification (optional).
 	OnVerified func(r *http.Request, identity *resolver.AgentIdentity)
 
@@ -54,18 +59,29 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 	if cfg.OnRejected == nil {
 		cfg.OnRejected = defaultOnRejected
 	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	log := cfg.Logger.With("component", "gateway")
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+
 			// Check for WBA signature presence
 			sigInput := r.Header.Get("Signature-Input")
 			sig := r.Header.Get("Signature")
 
 			if sigInput == "" || sig == "" {
 				if cfg.RequireWBA {
+					log.Warn("rejected unsigned request",
+						"method", r.Method, "path", r.URL.Path,
+						"reason", "missing_headers")
 					cfg.OnRejected(w, r, fmt.Errorf("missing WBA signature headers"))
 					return
 				}
+				log.Debug("passthrough unsigned request",
+					"method", r.Method, "path", r.URL.Path)
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -74,6 +90,9 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 			label, params, err := findWBASignature(sigInput)
 			if err != nil {
 				if cfg.RequireWBA {
+					log.Warn("rejected request without WBA tag",
+						"method", r.Method, "path", r.URL.Path,
+						"error", err)
 					cfg.OnRejected(w, r, fmt.Errorf("no WBA signature found: %w", err))
 					return
 				}
@@ -87,6 +106,10 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 			// Resolve key
 			pubKey, identity, err := cfg.Resolver.Resolve(r.Context(), params.KeyID, signatureAgent)
 			if err != nil {
+				log.Warn("key resolution failed",
+					"method", r.Method, "path", r.URL.Path,
+					"kid", params.KeyID, "agent", signatureAgent,
+					"error", err)
 				cfg.OnRejected(w, r, fmt.Errorf("key resolution failed: %w", err))
 				return
 			}
@@ -95,6 +118,9 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 			verifier := httpsig.NewVerifier()
 			allParams, signatures, err := verifier.ExtractSignatures(r)
 			if err != nil {
+				log.Warn("signature extraction failed",
+					"method", r.Method, "path", r.URL.Path,
+					"error", err)
 				cfg.OnRejected(w, r, fmt.Errorf("extract signatures: %w", err))
 				return
 			}
@@ -110,17 +136,28 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 				}
 			}
 			if matchedParams == nil || matchedSig == nil {
+				log.Warn("WBA label not in Signature header",
+					"method", r.Method, "path", r.URL.Path,
+					"label", label)
 				cfg.OnRejected(w, r, fmt.Errorf("WBA signature label %q not found in Signature header", label))
 				return
 			}
 
 			if err := verifier.Verify(r, *matchedParams, matchedSig, pubKey); err != nil {
+				log.Warn("signature verification failed",
+					"method", r.Method, "path", r.URL.Path,
+					"kid", identity.KID, "domain", identity.Domain,
+					"error", err)
 				cfg.OnRejected(w, r, fmt.Errorf("signature verification failed: %w", err))
 				return
 			}
 
 			// Enforce nonce policy
 			if err := cfg.NoncePolicy.Validate(r.Context(), matchedParams.Nonce, matchedParams.Created, matchedParams.Expires); err != nil {
+				log.Warn("nonce policy violation",
+					"method", r.Method, "path", r.URL.Path,
+					"kid", identity.KID,
+					"error", err)
 				cfg.OnRejected(w, r, fmt.Errorf("nonce policy violation: %w", err))
 				return
 			}
@@ -132,6 +169,12 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 			if identity.AgentID != "" {
 				r.Header.Set(HeaderAgentID, identity.AgentID)
 			}
+
+			log.Info("verified request",
+				"method", r.Method, "path", r.URL.Path,
+				"agent_id", identity.AgentID, "domain", identity.Domain,
+				"kid", identity.KID, "mode", identity.Mode,
+				"latency", time.Since(start))
 
 			if cfg.OnVerified != nil {
 				cfg.OnVerified(r, identity)

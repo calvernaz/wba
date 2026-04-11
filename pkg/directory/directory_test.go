@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,7 +79,7 @@ func TestHandler_PathRouting(t *testing.T) {
 	h := NewHandler(store)
 
 	req := httptest.NewRequest(http.MethodGet,
-		"/directories/agent-1"+WellKnownPath, nil)
+		"/directories/tenant-1/agent-1"+WellKnownPath, nil)
 	w := httptest.NewRecorder()
 
 	h.ServeHTTP(w, req)
@@ -91,6 +92,23 @@ func TestHandler_PathRouting(t *testing.T) {
 	json.Unmarshal(w.Body.Bytes(), &dir)
 	if len(dir.Keys) != 1 || dir.Keys[0].KID != kid {
 		t.Error("path routing returned wrong keys")
+	}
+}
+
+func TestHandler_PathRoutingRejectsSuspendedAgent(t *testing.T) {
+	store, _ := setupTestStore(t)
+	if err := store.UpdateAgentStatus(context.Background(), "tenant-1", "agent-1", keystore.StatusSuspended); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(store)
+	req := httptest.NewRequest(http.MethodGet, "/directories/tenant-1/agent-1"+WellKnownPath, nil)
+	w := httptest.NewRecorder()
+
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body = %s", w.Code, w.Body.String())
 	}
 }
 
@@ -161,24 +179,129 @@ func TestFindKeyInDirectory(t *testing.T) {
 	}
 }
 
-func TestExtractAgentIDFromPath(t *testing.T) {
+func TestExtractTenantAgentFromPath(t *testing.T) {
 	tests := []struct {
-		path    string
-		wantID  string
-		wantOK  bool
+		path       string
+		wantTenant string
+		wantAgent  string
+		wantOK     bool
 	}{
-		{"/directories/agent-1/.well-known/http-message-signatures-directory", "agent-1", true},
-		{"/directories/abc-def-123/.well-known/http-message-signatures-directory", "abc-def-123", true},
-		{"/.well-known/http-message-signatures-directory", "", false},
-		{"/directories/agent-1/other", "", false},
-		{"/other/path", "", false},
+		{"/directories/tenant-1/agent-1/.well-known/http-message-signatures-directory", "tenant-1", "agent-1", true},
+		{"/directories/t1/abc-def-123/.well-known/http-message-signatures-directory", "t1", "abc-def-123", true},
+		{"/.well-known/http-message-signatures-directory", "", "", false},
+		{"/directories/agent-1/.well-known/http-message-signatures-directory", "", "", false}, // old format — no tenant
+		{"/directories/tenant-1/agent-1/other", "", "", false},
+		{"/other/path", "", "", false},
+		{"/directories//agent-1/.well-known/http-message-signatures-directory", "", "", false},   // empty tenant
+		{"/directories/tenant-1//.well-known/http-message-signatures-directory", "", "", false},  // empty agent
 	}
 
 	for _, tt := range tests {
-		id, ok := extractAgentIDFromPath(tt.path)
-		if ok != tt.wantOK || id != tt.wantID {
-			t.Errorf("extractAgentIDFromPath(%q) = (%q, %v), want (%q, %v)",
-				tt.path, id, ok, tt.wantID, tt.wantOK)
+		tenant, agent, ok := extractTenantAgentFromPath(tt.path)
+		if ok != tt.wantOK || tenant != tt.wantTenant || agent != tt.wantAgent {
+			t.Errorf("extractTenantAgentFromPath(%q) = (%q, %q, %v), want (%q, %q, %v)",
+				tt.path, tenant, agent, ok, tt.wantTenant, tt.wantAgent, tt.wantOK)
 		}
+	}
+}
+
+func TestParseMaxAge(t *testing.T) {
+	tests := []struct {
+		header string
+		want   time.Duration
+	}{
+		{"max-age=300", 300 * time.Second},
+		{"public, max-age=3600", 3600 * time.Second},
+		{"max-age=0", 0},
+		{"", 0},
+		{"no-cache", 0},
+		{"no-store", 0},
+		{"no-store, max-age=300", 0},
+		{"no-cache, max-age=600", 0},
+		{"public, No-Cache, max-age=300", 0},
+		{"max-age=60, public", 60 * time.Second},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.header, func(t *testing.T) {
+			got := parseMaxAge(tt.header)
+			if got != tt.want {
+				t.Errorf("parseMaxAge(%q) = %v, want %v", tt.header, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFetchDirectoryWithMeta_ContentTypeValidation(t *testing.T) {
+	// Server returning wrong content type
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "max-age=300")
+		json.NewEncoder(w).Encode(DirectoryResponse{
+			Keys: []jwkutil.JWK{{KID: "k1", KTY: "OKP"}},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewRemoteClient()
+	client.SetHTTPClient(srv.Client())
+	client.SetBaseURLForTest(srv.URL)
+
+	_, err := client.FetchDirectoryWithMeta(context.Background(), "test.com")
+	if err == nil {
+		t.Fatal("expected error for wrong Content-Type")
+	}
+	if !strings.Contains(err.Error(), "Content-Type") {
+		t.Errorf("error = %q, want mention of Content-Type", err.Error())
+	}
+}
+
+func TestFetchDirectoryWithMeta_CorrectContentType(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", ContentType)
+		w.Header().Set("Cache-Control", "max-age=600")
+		json.NewEncoder(w).Encode(DirectoryResponse{
+			Keys: []jwkutil.JWK{{KID: "k1", KTY: "OKP"}},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewRemoteClient()
+	client.SetHTTPClient(srv.Client())
+	client.SetBaseURLForTest(srv.URL)
+
+	result, err := client.FetchDirectoryWithMeta(context.Background(), "test.com")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.MaxAge != 600*time.Second {
+		t.Errorf("MaxAge = %v, want 600s", result.MaxAge)
+	}
+	if len(result.Directory.Keys) != 1 || result.Directory.Keys[0].KID != "k1" {
+		t.Error("unexpected directory content")
+	}
+}
+
+func TestFetchDirectory_BackwardCompat(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", ContentType)
+		w.Header().Set("Cache-Control", "max-age=300")
+		json.NewEncoder(w).Encode(DirectoryResponse{
+			Keys: []jwkutil.JWK{{KID: "k1", KTY: "OKP"}},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewRemoteClient()
+	client.SetHTTPClient(srv.Client())
+	client.SetBaseURLForTest(srv.URL)
+
+	// FetchDirectory returns *DirectoryResponse (old signature)
+	dir, err := client.FetchDirectory(context.Background(), "test.com")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(dir.Keys) != 1 || dir.Keys[0].KID != "k1" {
+		t.Error("unexpected directory content from backward-compat FetchDirectory")
 	}
 }

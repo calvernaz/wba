@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -33,17 +34,31 @@ type DirectoryResponse struct {
 // Handler serves hosted agent directories.
 type Handler struct {
 	store keystore.Store
+	log   *slog.Logger
 }
 
 // NewHandler creates a directory handler backed by the given store.
-func NewHandler(store keystore.Store) *Handler {
-	return &Handler{store: store}
+func NewHandler(store keystore.Store, opts ...HandlerOption) *Handler {
+	h := &Handler{store: store, log: slog.Default()}
+	for _, o := range opts {
+		o(h)
+	}
+	h.log = h.log.With("component", "directory")
+	return h
+}
+
+// HandlerOption configures a directory Handler.
+type HandlerOption func(*Handler)
+
+// WithLogger sets the logger for the directory handler.
+func WithLogger(l *slog.Logger) HandlerOption {
+	return func(h *Handler) { h.log = l }
 }
 
 // ServeHTTP handles requests for the directory.
 // It supports two routing modes:
 //   - Subdomain: Host header contains "<agent-domain>" → lookup by domain
-//   - Path: URL path contains /directories/{agent-id}/.well-known/... → lookup by agent ID
+//   - Path: URL path contains /directories/{tenant}/{agent-id}/.well-known/... → tenant-scoped lookup
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -52,26 +67,47 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	// Try path-based routing first: /directories/{agent-id}/.well-known/http-message-signatures-directory
-	agentID, ok := extractAgentIDFromPath(r.URL.Path)
+	// Try path-based routing first: /directories/{tenant}/{agent-id}/.well-known/http-message-signatures-directory
+	tenantID, agentID, ok := extractTenantAgentFromPath(r.URL.Path)
 	if ok {
-		h.serveByAgentID(ctx, w, agentID)
+		h.log.Debug("serving directory by tenant/agent", "tenant_id", tenantID, "agent_id", agentID)
+		h.serveByTenantAgent(ctx, w, tenantID, agentID)
 		return
 	}
 
 	// Fall back to subdomain-based routing
 	domain := extractDomain(r.Host)
+	h.log.Debug("serving directory by domain", "domain", domain)
 	h.serveByDomain(ctx, w, domain)
 }
 
-func (h *Handler) serveByAgentID(ctx context.Context, w http.ResponseWriter, agentID string) {
-	// We need to find the agent across tenants — for directory serving we look up all active keys
-	keys, err := h.findKeysByAgentID(ctx, agentID)
+func (h *Handler) serveByTenantAgent(ctx context.Context, w http.ResponseWriter, tenantID, agentID string) {
+	agent, err := h.store.GetAgent(ctx, tenantID, agentID)
 	if err != nil {
 		http.Error(w, "agent not found", http.StatusNotFound)
 		return
 	}
-	h.writeDirectory(w, keys)
+	if agent.Status != keystore.StatusActive {
+		http.Error(w, "agent not active", http.StatusForbidden)
+		return
+	}
+	keys, err := h.store.GetActiveKeys(ctx, agentID)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	// Filter keys to only those belonging to this tenant
+	var tenantKeys []keystore.StoredKey
+	for _, k := range keys {
+		if k.TenantID == tenantID {
+			tenantKeys = append(tenantKeys, k)
+		}
+	}
+	if len(tenantKeys) == 0 {
+		http.Error(w, "agent not found", http.StatusNotFound)
+		return
+	}
+	h.writeDirectory(w, tenantKeys)
 }
 
 func (h *Handler) serveByDomain(ctx context.Context, w http.ResponseWriter, domain string) {
@@ -153,8 +189,9 @@ func appendSignatureHeaders(w http.ResponseWriter, k keystore.StoredKey) {
 		w.Header().Set("Signature-Input", k.DirectoryInput)
 	}
 
-	sigVal := fmt.Sprintf("dir-%s=:%s:", k.KID[:8],
-		base64Encode(k.DirectorySig))
+	// SFV dictionary keys must be lowercase alpha start; derive a safe label
+	label := safeSFVLabel(k.KID)
+	sigVal := fmt.Sprintf("%s=:%s:", label, base64Encode(k.DirectorySig))
 	existingSig := w.Header().Get("Signature")
 	if existingSig != "" {
 		w.Header().Set("Signature", existingSig+", "+sigVal)
@@ -163,28 +200,58 @@ func appendSignatureHeaders(w http.ResponseWriter, k keystore.StoredKey) {
 	}
 }
 
+// safeSFVLabel converts a KID (base64url) into a valid SFV dictionary key.
+// SFV keys: lcalpha *( lcalpha / DIGIT / "_" / "-" / "." / "*" )
+func safeSFVLabel(kid string) string {
+	var b strings.Builder
+	b.WriteString("dir")
+	for i := 0; i < len(kid) && b.Len() < 16; i++ {
+		ch := kid[i]
+		switch {
+		case ch >= 'a' && ch <= 'z', ch >= '0' && ch <= '9', ch == '_', ch == '-', ch == '.', ch == '*':
+			b.WriteByte(ch)
+		case ch >= 'A' && ch <= 'Z':
+			b.WriteByte(ch + 32) // lowercase
+		}
+	}
+	return b.String()
+}
+
 // findKeysByAgentID searches for active keys by agent ID across all tenants.
 func (h *Handler) findKeysByAgentID(ctx context.Context, agentID string) ([]keystore.StoredKey, error) {
 	return h.store.GetActiveKeys(ctx, agentID)
 }
 
-func extractAgentIDFromPath(path string) (string, bool) {
-	// Pattern: /directories/{agent-id}/.well-known/http-message-signatures-directory
+func extractTenantAgentFromPath(path string) (string, string, bool) {
+	// Pattern: /directories/{tenant}/{agent-id}/.well-known/http-message-signatures-directory
 	const prefix = "/directories/"
 	if !strings.HasPrefix(path, prefix) {
-		return "", false
+		return "", "", false
 	}
 	rest := path[len(prefix):]
+
+	// Extract tenant
 	idx := strings.Index(rest, "/")
 	if idx == -1 {
-		return "", false
+		return "", "", false
+	}
+	tenantID := rest[:idx]
+	rest = rest[idx+1:]
+
+	// Extract agent-id
+	idx = strings.Index(rest, "/")
+	if idx == -1 {
+		return "", "", false
 	}
 	agentID := rest[:idx]
 	remaining := rest[idx:]
 	if remaining != WellKnownPath {
-		return "", false
+		return "", "", false
 	}
-	return agentID, true
+	if tenantID == "" || agentID == "" {
+		return "", "", false
+	}
+	return tenantID, agentID, true
 }
 
 func extractDomain(host string) string {
@@ -237,9 +304,19 @@ func encodeBase64(data []byte) string {
 
 // --- Remote Directory Fetching ---
 
+// FetchResult holds a fetched directory response along with cache metadata.
+type FetchResult struct {
+	Directory      *DirectoryResponse
+	MaxAge         time.Duration // from Cache-Control: max-age=N; 0 means not present
+	Signature      string        // raw Signature header value
+	SignatureInput string        // raw Signature-Input header value
+	Authority      string        // request authority (host) used for the fetch
+}
+
 // RemoteClient fetches and validates remote agent directories.
 type RemoteClient struct {
-	httpClient *http.Client
+	httpClient  *http.Client
+	baseURLOverride string // for testing only; when set, replaces https://<domain>
 }
 
 // NewRemoteClient creates a client for fetching remote directories.
@@ -251,9 +328,38 @@ func NewRemoteClient() *RemoteClient {
 	}
 }
 
+// SetHTTPClient replaces the HTTP client (useful for testing).
+func (c *RemoteClient) SetHTTPClient(hc *http.Client) {
+	c.httpClient = hc
+}
+
+// SetBaseURLForTest overrides the base URL used for fetching (useful for testing).
+// When set, requests go to baseURL + WellKnownPath instead of https://<domain> + WellKnownPath.
+func (c *RemoteClient) SetBaseURLForTest(base string) {
+	c.baseURLOverride = base
+}
+
+func (c *RemoteClient) buildURL(agentDomain string) string {
+	if c.baseURLOverride != "" {
+		return c.baseURLOverride + WellKnownPath
+	}
+	return "https://" + agentDomain + WellKnownPath
+}
+
 // FetchDirectory fetches the key directory from a remote agent domain.
+// It returns only the directory response for backward compatibility.
 func (c *RemoteClient) FetchDirectory(ctx context.Context, agentDomain string) (*DirectoryResponse, error) {
-	url := "https://" + agentDomain + WellKnownPath
+	result, err := c.FetchDirectoryWithMeta(ctx, agentDomain)
+	if err != nil {
+		return nil, err
+	}
+	return result.Directory, nil
+}
+
+// FetchDirectoryWithMeta fetches the key directory along with cache metadata
+// extracted from the HTTP response (e.g. Cache-Control max-age).
+func (c *RemoteClient) FetchDirectoryWithMeta(ctx context.Context, agentDomain string) (*FetchResult, error) {
+	url := c.buildURL(agentDomain)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("directory: create request: %w", err)
@@ -270,12 +376,59 @@ func (c *RemoteClient) FetchDirectory(ctx context.Context, agentDomain string) (
 		return nil, fmt.Errorf("directory: %s returned %d", url, resp.StatusCode)
 	}
 
+	// Validate content type
+	ct := resp.Header.Get("Content-Type")
+	if !strings.HasPrefix(ct, ContentType) {
+		return nil, fmt.Errorf("directory: %s returned unexpected Content-Type %q", url, ct)
+	}
+
 	var dir DirectoryResponse
 	if err := json.NewDecoder(resp.Body).Decode(&dir); err != nil {
 		return nil, fmt.Errorf("directory: decode response: %w", err)
 	}
 
-	return &dir, nil
+	maxAge := parseMaxAge(resp.Header.Get("Cache-Control"))
+
+	return &FetchResult{
+		Directory:      &dir,
+		MaxAge:         maxAge,
+		Signature:      resp.Header.Get("Signature"),
+		SignatureInput: resp.Header.Get("Signature-Input"),
+		Authority:      req.URL.Host,
+	}, nil
+}
+
+// parseMaxAge extracts the max-age value from a Cache-Control header.
+// Returns 0 if no valid max-age is found or if no-store/no-cache directives are present.
+func parseMaxAge(cc string) time.Duration {
+	if cc == "" {
+		return 0
+	}
+
+	// If no-store or no-cache is present, don't cache based on this header
+	lower := strings.ToLower(cc)
+	if strings.Contains(lower, "no-store") || strings.Contains(lower, "no-cache") {
+		return 0
+	}
+
+	const prefix = "max-age="
+	for _, part := range strings.Split(cc, ",") {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(part, prefix) {
+			val := part[len(prefix):]
+			var secs int
+			for _, ch := range val {
+				if ch < '0' || ch > '9' {
+					break
+				}
+				secs = secs*10 + int(ch-'0')
+			}
+			if secs > 0 {
+				return time.Duration(secs) * time.Second
+			}
+		}
+	}
+	return 0
 }
 
 // FindKeyInDirectory looks up a key by kid in a directory response.

@@ -22,34 +22,35 @@ const (
 
 // Agent represents a registered agent/bot.
 type Agent struct {
-	ID          string
-	TenantID    string
-	Domain      string // e.g. "acme-bot.com"
-	Name        string
-	Description string
-	Status      AgentStatus
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID          string      `json:"id"`
+	TenantID    string      `json:"tenant_id"`
+	Domain      string      `json:"domain"`
+	Name        string      `json:"name"`
+	Description string      `json:"description,omitempty"`
+	Status      AgentStatus `json:"status"`
+	CreatedAt   time.Time   `json:"created_at"`
+	UpdatedAt   time.Time   `json:"updated_at"`
 }
 
 // StoredKey represents a public key stored for an agent.
 type StoredKey struct {
-	KID            string // JWK Thumbprint
-	AgentID        string
-	TenantID       string
-	PublicKey       jwkutil.JWK
-	NotBefore      time.Time
-	ExpiresAt      time.Time
-	DirectorySig   []byte // stored directory self-signature (from PoP)
-	DirectoryInput string // stored Signature-Input for the directory response
-	Active         bool
-	CreatedAt      time.Time
+	KID            string      `json:"kid"`
+	AgentID        string      `json:"agent_id"`
+	TenantID       string      `json:"tenant_id"`
+	PublicKey      jwkutil.JWK  `json:"public_key"`
+	NotBefore      time.Time   `json:"not_before"`
+	ExpiresAt      time.Time   `json:"expires_at"`
+	DirectorySig   []byte      `json:"-"`
+	DirectoryInput string      `json:"-"`
+	Active         bool        `json:"active"`
+	CreatedAt      time.Time   `json:"created_at"`
 }
 
 // Store is the interface for multi-tenant key storage.
 type Store interface {
 	// Agent CRUD
 	CreateAgent(ctx context.Context, agent Agent) error
+	DeleteAgent(ctx context.Context, tenantID, agentID string) error
 	GetAgent(ctx context.Context, tenantID, agentID string) (*Agent, error)
 	GetAgentByDomain(ctx context.Context, domain string) (*Agent, error)
 	ListAgents(ctx context.Context, tenantID string) ([]Agent, error)
@@ -115,6 +116,27 @@ func (m *MemoryStore) GetAgent(_ context.Context, tenantID, agentID string) (*Ag
 	return &a, nil
 }
 
+func (m *MemoryStore) DeleteAgent(_ context.Context, tenantID, agentID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	a, ok := m.agents[agentID]
+	if !ok || a.TenantID != tenantID {
+		return errors.New("keystore: agent not found")
+	}
+
+	delete(m.agents, agentID)
+	delete(m.byDomain, a.Domain)
+
+	for kid, key := range m.keys {
+		if key.AgentID == agentID {
+			delete(m.keys, kid)
+		}
+	}
+
+	return nil
+}
+
 func (m *MemoryStore) GetAgentByDomain(_ context.Context, domain string) (*Agent, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -157,6 +179,10 @@ func (m *MemoryStore) UpdateAgentStatus(_ context.Context, tenantID, agentID str
 func (m *MemoryStore) StoreKey(_ context.Context, key StoredKey) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if _, exists := m.keys[key.KID]; exists {
+		return errors.New("keystore: key already exists")
+	}
 
 	key.CreatedAt = time.Now()
 	key.Active = true

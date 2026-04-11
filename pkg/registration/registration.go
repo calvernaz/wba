@@ -12,11 +12,14 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/calvernaz/wba/pkg/authn"
 	"github.com/calvernaz/wba/pkg/jwkutil"
 	"github.com/calvernaz/wba/pkg/keystore"
 )
@@ -24,15 +27,24 @@ import (
 // DefaultKeyLifetime is the default validity period for new keys.
 const DefaultKeyLifetime = 90 * 24 * time.Hour // 90 days
 
+// DefaultMaxBodySize is the maximum request body size for registration endpoints (64 KB).
+const DefaultMaxBodySize int64 = 64 << 10
+
 // Handler handles registration API requests.
 type Handler struct {
-	store keystore.Store
-	mux   *http.ServeMux
+	store       keystore.Store
+	log         *slog.Logger
+	mux         *http.ServeMux
+	maxBodySize int64
 }
 
 // NewHandler creates a registration API handler.
-func NewHandler(store keystore.Store) *Handler {
-	h := &Handler{store: store}
+func NewHandler(store keystore.Store, opts ...HandlerOption) *Handler {
+	h := &Handler{store: store, log: slog.Default(), maxBodySize: DefaultMaxBodySize}
+	for _, o := range opts {
+		o(h)
+	}
+	h.log = h.log.With("component", "registration")
 	h.mux = http.NewServeMux()
 	h.mux.HandleFunc("POST /v1/agents/register", h.handleRegister)
 	h.mux.HandleFunc("POST /v1/agents/{id}/rotate", h.handleRotate)
@@ -41,15 +53,27 @@ func NewHandler(store keystore.Store) *Handler {
 	return h
 }
 
+// HandlerOption configures a registration Handler.
+type HandlerOption func(*Handler)
+
+// WithLogger sets the logger for the registration handler.
+func WithLogger(l *slog.Logger) HandlerOption {
+	return func(h *Handler) { h.log = l }
+}
+
+// WithMaxBodySize sets the maximum request body size for POST endpoints.
+func WithMaxBodySize(n int64) HandlerOption {
+	return func(h *Handler) { h.maxBodySize = n }
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
 }
 
 // RegisterRequest is the JSON body for agent registration.
 type RegisterRequest struct {
-	TenantID    string     `json:"tenant_id"`
-	AgentDomain string     `json:"agent_domain"`
-	AgentName   string     `json:"agent_name"`
+	AgentDomain  string      `json:"agent_domain"`
+	AgentName    string      `json:"agent_name"`
 	PublicKeyJWK jwkutil.JWK `json:"public_key_jwk"`
 	// Proof: base64url-encoded signature over the challenge (agent_domain + "|" + timestamp)
 	Proof     string `json:"proof"`
@@ -87,20 +111,33 @@ type KeyInfo struct {
 }
 
 func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, h.maxBodySize)
 	var req RegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
 
-	if req.TenantID == "" || req.AgentDomain == "" {
-		writeError(w, http.StatusBadRequest, "tenant_id and agent_domain are required")
+	if req.AgentDomain == "" {
+		writeError(w, http.StatusBadRequest, "agent_domain is required")
 		return
 	}
 	if req.PublicKeyJWK.KTY == "" {
 		writeError(w, http.StatusBadRequest, "public_key_jwk is required")
 		return
 	}
+
+	// Tenant ID from authenticated identity
+	id := authn.IdentityFromContext(r.Context())
+	if id == nil {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	tenantID := id.TenantID
 
 	// Verify proof of possession
 	if err := verifyProof(req.PublicKeyJWK, req.AgentDomain, req.Timestamp, req.Proof); err != nil {
@@ -121,7 +158,7 @@ func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// Create agent
 	agent := keystore.Agent{
 		ID:       agentID,
-		TenantID: req.TenantID,
+		TenantID: tenantID,
 		Domain:   req.AgentDomain,
 		Name:     req.AgentName,
 		Status:   keystore.StatusActive,
@@ -136,15 +173,25 @@ func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request) {
 	storedKey := keystore.StoredKey{
 		KID:       kid,
 		AgentID:   agentID,
-		TenantID:  req.TenantID,
+		TenantID:  tenantID,
 		PublicKey:  jwkutil.PublicJWK(req.PublicKeyJWK),
 		NotBefore: now,
 		ExpiresAt: now.Add(DefaultKeyLifetime),
 	}
 	if err := h.store.StoreKey(r.Context(), storedKey); err != nil {
+		if rollbackErr := h.store.DeleteAgent(r.Context(), tenantID, agentID); rollbackErr != nil {
+			h.log.Error("failed to roll back agent after key storage failure",
+				"agent_id", agentID, "tenant_id", tenantID, "rollback_error", rollbackErr)
+			writeError(w, http.StatusInternalServerError, "failed to store key: "+err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to store key: "+err.Error())
 		return
 	}
+
+	h.log.Info("agent registered",
+		"agent_id", agentID, "domain", req.AgentDomain,
+		"tenant_id", tenantID, "kid", kid)
 
 	resp := RegisterResponse{
 		AgentID: agentID,
@@ -157,13 +204,12 @@ func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleRotate(w http.ResponseWriter, r *http.Request) {
 	agentID := r.PathValue("id")
 
-	// Look up the agent — we need to find it across tenants for now
-	// In production, tenant ID would come from auth context
-	tenantID := r.Header.Get("X-Tenant-ID")
-	if tenantID == "" {
-		writeError(w, http.StatusBadRequest, "X-Tenant-ID header required")
+	id := authn.IdentityFromContext(r.Context())
+	if id == nil {
+		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
+	tenantID := id.TenantID
 
 	agent, err := h.store.GetAgent(r.Context(), tenantID, agentID)
 	if err != nil {
@@ -172,7 +218,12 @@ func (h *Handler) handleRotate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req RotateRequest
+	r.Body = http.MaxBytesReader(w, r.Body, h.maxBodySize)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
@@ -203,6 +254,9 @@ func (h *Handler) handleRotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.log.Info("key rotated",
+		"agent_id", agentID, "tenant_id", tenantID, "kid", kid)
+
 	writeJSON(w, http.StatusOK, map[string]string{
 		"kid":      kid,
 		"agent_id": agentID,
@@ -212,11 +266,12 @@ func (h *Handler) handleRotate(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleGetAgent(w http.ResponseWriter, r *http.Request) {
 	agentID := r.PathValue("id")
-	tenantID := r.Header.Get("X-Tenant-ID")
-	if tenantID == "" {
-		writeError(w, http.StatusBadRequest, "X-Tenant-ID header required")
+	id := authn.IdentityFromContext(r.Context())
+	if id == nil {
+		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
+	tenantID := id.TenantID
 
 	agent, err := h.store.GetAgent(r.Context(), tenantID, agentID)
 	if err != nil {
@@ -247,21 +302,27 @@ func (h *Handler) handleGetAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
+	agentID := r.PathValue("id")
 	kid := r.PathValue("kid")
-	tenantID := r.Header.Get("X-Tenant-ID")
-	if tenantID == "" {
-		writeError(w, http.StatusBadRequest, "X-Tenant-ID header required")
+	id := authn.IdentityFromContext(r.Context())
+	if id == nil {
+		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
+	tenantID := id.TenantID
 
-	// Verify the key belongs to the tenant
+	// Verify the key belongs to the tenant (404 hides existence from other tenants)
 	key, err := h.store.GetKey(r.Context(), kid)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "key not found")
 		return
 	}
 	if key.TenantID != tenantID {
-		writeError(w, http.StatusForbidden, "key does not belong to tenant")
+		writeError(w, http.StatusNotFound, "key not found")
+		return
+	}
+	if key.AgentID != agentID {
+		writeError(w, http.StatusNotFound, "key not found")
 		return
 	}
 
@@ -269,6 +330,9 @@ func (h *Handler) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to revoke key")
 		return
 	}
+
+	h.log.Info("key revoked",
+		"kid", kid, "tenant_id", tenantID)
 
 	writeJSON(w, http.StatusOK, map[string]string{
 		"kid":    kid,
@@ -327,6 +391,11 @@ func generateID() string {
 	b := make([]byte, 16)
 	rand.Read(b)
 	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func isMaxBytesError(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {

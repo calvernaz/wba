@@ -3,6 +3,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"time"
 
+	"github.com/calvernaz/wba/pkg/authn"
 	"github.com/calvernaz/wba/pkg/directory"
 	"github.com/calvernaz/wba/pkg/gateway"
 	"github.com/calvernaz/wba/pkg/httpsig"
@@ -23,6 +25,13 @@ import (
 
 func main() {
 	store := keystore.NewMemoryStore()
+
+	// Set up API key authentication
+	apiKeyStore := authn.NewMemoryAPIKeyStore()
+	apiKeyPlaintext, apiKeyRecord, _ := authn.GenerateAPIKey("tenant-1", "e2e-test")
+	apiKeyStore.CreateAPIKey(context.Background(), apiKeyRecord)
+	apiKeyAuth := authn.NewAPIKeyAuthenticator(apiKeyStore)
+	authMiddleware := authn.Middleware(apiKeyAuth)
 
 	regHandler := registration.NewHandler(store)
 	dirHandler := directory.NewHandler(store)
@@ -40,7 +49,7 @@ func main() {
 	})
 
 	mux := http.NewServeMux()
-	mux.Handle("/v1/agents/", regHandler)
+	mux.Handle("/v1/agents/", authMiddleware(regHandler))
 	mux.Handle(directory.WellKnownPath, dirHandler)
 	mux.Handle("/api/", gwMiddleware(backend))
 
@@ -63,7 +72,6 @@ func main() {
 	ts := time.Now().Unix()
 	proof := registration.CreateProof(edPriv, "acme-bot.com", ts)
 	regBody, _ := json.Marshal(registration.RegisterRequest{
-		TenantID:     "tenant-1",
 		AgentDomain:  "acme-bot.com",
 		AgentName:    "ACME Bot",
 		PublicKeyJWK: pub,
@@ -71,7 +79,10 @@ func main() {
 		Timestamp:    ts,
 	})
 
-	resp, _ := http.Post(server.URL+"/v1/agents/register", "application/json", bytes.NewReader(regBody))
+	regReq, _ := http.NewRequest("POST", server.URL+"/v1/agents/register", bytes.NewReader(regBody))
+	regReq.Header.Set("Content-Type", "application/json")
+	regReq.Header.Set("Authorization", "Bearer "+apiKeyPlaintext)
+	resp, _ := http.DefaultClient.Do(regReq)
 	respBody, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	fmt.Printf("   Status: %d\n", resp.StatusCode)

@@ -18,14 +18,18 @@ import (
 
 func main() {
 	serverURL := flag.String("server", "http://localhost:8080", "WBA platform URL")
-	tenantID := flag.String("tenant", "", "tenant ID")
+	apiKey := flag.String("api-key", "", "API key for authentication (or WBA_API_KEY env var)")
 	domain := flag.String("domain", "", "agent domain")
 	name := flag.String("name", "", "agent name")
 	privKeyFile := flag.String("key", "private.jwk", "path to private key JWK file")
 	flag.Parse()
 
-	if *tenantID == "" || *domain == "" {
-		fmt.Fprintln(os.Stderr, "usage: wba-register -tenant TENANT -domain DOMAIN [-name NAME] [-key private.jwk]")
+	key := *apiKey
+	if key == "" {
+		key = os.Getenv("WBA_API_KEY")
+	}
+	if key == "" || *domain == "" {
+		fmt.Fprintln(os.Stderr, "usage: wba-register -api-key KEY -domain DOMAIN [-name NAME] [-key private.jwk]")
 		os.Exit(1)
 	}
 
@@ -61,7 +65,6 @@ func main() {
 
 	// Build request
 	reqBody := registration.RegisterRequest{
-		TenantID:     *tenantID,
 		AgentDomain:  *domain,
 		AgentName:    *name,
 		PublicKeyJWK: pubJWK,
@@ -70,7 +73,15 @@ func main() {
 	}
 
 	bodyJSON, _ := json.Marshal(reqBody)
-	resp, err := http.Post(*serverURL+"/v1/agents/register", "application/json", bytes.NewReader(bodyJSON))
+	req, err := http.NewRequest("POST", *serverURL+"/v1/agents/register", bytes.NewReader(bodyJSON))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error building request: %v\n", err)
+		os.Exit(1)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+key)
+
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error registering: %v\n", err)
 		os.Exit(1)

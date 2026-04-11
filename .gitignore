@@ -22,3 +22,8 @@ Thumbs.db
 *.test
 *.out
 coverage.html
+/wba-sign
+web/node_modules/
+web/dist/
+.gstack/
+PLAN.md

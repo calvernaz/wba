@@ -51,6 +51,20 @@ func (s *PostgresStore) CreateAgent(ctx context.Context, agent Agent) error {
 	return nil
 }
 
+func (s *PostgresStore) DeleteAgent(ctx context.Context, tenantID, agentID string) error {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM agents WHERE id = $1 AND tenant_id = $2`,
+		agentID, tenantID)
+	if err != nil {
+		return fmt.Errorf("keystore: delete agent: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("keystore: agent not found")
+	}
+	return nil
+}
+
 func (s *PostgresStore) GetAgent(ctx context.Context, tenantID, agentID string) (*Agent, error) {
 	var a Agent
 	var status string

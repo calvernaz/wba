@@ -1,0 +1,24 @@
+# Compiled binaries (root only, not cmd/ source dirs)
+/wba-server
+/wba-keygen
+/wba-register
+/wba-verify
+
+# Keys (never commit)
+*.jwk
+*.pem
+keys/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test
+*.test
+*.out
+coverage.html

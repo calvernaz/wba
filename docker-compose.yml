@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: wba
+      POSTGRES_PASSWORD: wba
+      POSTGRES_DB: wba
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wba"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  wba-server:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      WBA_ADDR: ":8080"
+      WBA_DSN: "postgres://wba:wba@postgres:5432/wba?sslmode=disable"
+      WBA_NONCE: "none"
+      WBA_REQUIRE_WBA: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
